@@ -15,8 +15,44 @@ from app.api.v1.router import api_router, root_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import engine, init_db
+from app.integrations.github.auth import GitHubAuthError, GitHubConfigurationError
+from app.integrations.github.client import GitHubAPIError, GitHubErrorCategory
+from app.services.github_service import (
+    GitHubServiceError,
+    InstallationNotFoundError,
+    InstallationSuspendedError,
+    InvalidRepositoryPathError,
+    RepositoryInactiveError,
+    RepositoryNotFoundError,
+)
 
 logger = logging.getLogger(__name__)
+
+GITHUB_ERROR_RESPONSES: dict[GitHubErrorCategory, tuple[int, str]] = {
+    GitHubErrorCategory.UNAUTHORIZED: (
+        502,
+        "GitHub authentication failed.",
+    ),
+    GitHubErrorCategory.FORBIDDEN: (502, "GitHub denied the request."),
+    GitHubErrorCategory.NOT_FOUND: (404, "GitHub resource not found."),
+    GitHubErrorCategory.UNPROCESSABLE: (422, "GitHub rejected the request."),
+    GitHubErrorCategory.RATE_LIMITED: (429, "GitHub rate limit exceeded."),
+    GitHubErrorCategory.SERVER_ERROR: (502, "GitHub API is unavailable."),
+    GitHubErrorCategory.NETWORK: (502, "GitHub API could not be reached."),
+    GitHubErrorCategory.INVALID_RESPONSE: (
+        502,
+        "GitHub returned an invalid response.",
+    ),
+    GitHubErrorCategory.REQUEST_FAILED: (502, "GitHub API request failed."),
+}
+
+GITHUB_SERVICE_ERROR_RESPONSES: dict[type[GitHubServiceError], tuple[int, str]] = {
+    InstallationNotFoundError: (404, "GitHub installation not found."),
+    InstallationSuspendedError: (409, "GitHub installation is not active."),
+    RepositoryNotFoundError: (404, "Repository not found."),
+    RepositoryInactiveError: (409, "Repository is not active."),
+    InvalidRepositoryPathError: (400, "Invalid repository path."),
+}
 
 
 def _get_request_id(request: Request) -> str:
@@ -126,6 +162,82 @@ def create_app(*, initialize_database: bool = True) -> FastAPI:
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"detail": "Internal server error.", "request_id": request_id},
             headers={"X-Request-ID": request_id},
+        )
+
+    @application.exception_handler(GitHubConfigurationError)
+    async def github_configuration_error_handler(
+        request: Request,
+        _: GitHubConfigurationError,
+    ) -> JSONResponse:
+        """Report missing or invalid GitHub App configuration safely."""
+        logger.error(
+            "GitHub App configuration error: %s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "GitHub App is not configured correctly."},
+        )
+
+    @application.exception_handler(GitHubAuthError)
+    async def github_auth_error_handler(
+        request: Request,
+        _: GitHubAuthError,
+    ) -> JSONResponse:
+        """Report GitHub authentication failures without credentials."""
+        logger.warning(
+            "GitHub authentication failure: %s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"detail": "GitHub authentication failed."},
+        )
+
+    @application.exception_handler(GitHubAPIError)
+    async def github_api_error_handler(
+        request: Request,
+        exc: GitHubAPIError,
+    ) -> JSONResponse:
+        """Map GitHub API failures to safe API responses."""
+        response_status, detail = GITHUB_ERROR_RESPONSES[exc.category]
+        headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(exc.retry_after)
+        logger.warning(
+            "GitHub API error: category=%s status=%s path=%s [request_id=%s]",
+            exc.category.value,
+            exc.status_code,
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=response_status,
+            content={"detail": detail},
+            headers=headers,
+        )
+
+    @application.exception_handler(GitHubServiceError)
+    async def github_service_error_handler(
+        request: Request,
+        exc: GitHubServiceError,
+    ) -> JSONResponse:
+        """Map GitHub business-rule failures to safe API responses."""
+        response_status, detail = GITHUB_SERVICE_ERROR_RESPONSES.get(
+            type(exc),
+            (400, "GitHub request could not be completed."),
+        )
+        logger.info(
+            "GitHub service error: %s path=%s [request_id=%s]",
+            type(exc).__name__,
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=response_status,
+            content={"detail": detail},
         )
 
     return application

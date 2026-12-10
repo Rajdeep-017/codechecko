@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./codepilot.db"
     groq_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-120b"
+    github_app_id: int | None = None
+    github_private_key_path: Path | None = None
+    github_api_version: str = "2026-03-10"
 
     @field_validator("database_url")
     @classmethod
@@ -55,6 +58,38 @@ class Settings(BaseSettings):
 
         resolved_path = (BACKEND_DIR / database_path).resolve()
         return f"{SQLITE_URL_PREFIX}{resolved_path.as_posix()}"
+
+    @field_validator("github_app_id", mode="before")
+    @classmethod
+    def parse_github_app_id(cls, value: object) -> object:
+        """Treat an empty environment value as an unconfigured App ID."""
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
+
+    @field_validator("github_private_key_path", mode="before")
+    @classmethod
+    def resolve_github_private_key_path(cls, value: object) -> object:
+        """Resolve a configured key path against the backend directory."""
+        if value is None:
+            return None
+        raw_path = str(value).strip()
+        if not raw_path:
+            return None
+
+        private_key_path = Path(raw_path).expanduser()
+        if not private_key_path.is_absolute():
+            private_key_path = (BACKEND_DIR / private_key_path).resolve()
+        return private_key_path
+
+    @field_validator("github_api_version")
+    @classmethod
+    def validate_github_api_version(cls, value: str) -> str:
+        """Ensure the GitHub version header has a value."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("GITHUB_API_VERSION must not be empty.")
+        return cleaned
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Self:

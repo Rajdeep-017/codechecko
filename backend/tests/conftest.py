@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 # Configure the application before importing any app modules. The tests use
@@ -14,13 +14,20 @@ os.environ["APP_ENV"] = "test"
 os.environ["DEBUG"] = "false"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy.engine import Engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 
+from app.api.v1.endpoints.github import get_github_service  # noqa: E402
+from app.core.config import Settings  # noqa: E402
 from app.db.session import create_db_engine, get_db, init_db  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.services.github_service import GitHubService  # noqa: E402
 
 
 @pytest.fixture()
@@ -60,9 +67,18 @@ def db_session(
 
 @pytest.fixture()
 def client(
-    session_factory: sessionmaker[Session],
+    app: FastAPI,
 ) -> Generator[TestClient, None, None]:
     """Provide a test client wired to the temporary database."""
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def app(
+    session_factory: sessionmaker[Session],
+) -> Generator[FastAPI, None, None]:
+    """Provide an application whose database is the temporary test database."""
     application = create_app(initialize_database=False)
 
     def override_get_db() -> Generator[Session, None, None]:
@@ -74,7 +90,67 @@ def client(
 
     application.dependency_overrides[get_db] = override_get_db
     try:
-        with TestClient(application) as test_client:
-            yield test_client
+        yield application
     finally:
         application.dependency_overrides.clear()
+
+
+@pytest.fixture(scope="session")
+def rsa_key_pair(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    """Generate a temporary RSA key pair for GitHub App JWT tests."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_dir = tmp_path_factory.mktemp("github-app-keys")
+    private_key_path = key_dir / "private-key.pem"
+    public_key_path = key_dir / "public-key.pem"
+
+    private_key_path.write_bytes(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    public_key_path.write_bytes(
+        private_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    return private_key_path, public_key_path
+
+
+@pytest.fixture()
+def github_settings(rsa_key_pair: tuple[Path, Path]) -> Settings:
+    """Settings configured with a temporary GitHub App test key."""
+    private_key_path, _ = rsa_key_pair
+    return Settings(
+        app_name="CodePilot",
+        app_env="test",
+        debug=False,
+        database_url="sqlite:///:memory:",
+        github_app_id=123456,
+        github_private_key_path=private_key_path,
+        github_api_version="2026-03-10",
+    )
+
+
+@pytest.fixture()
+def override_github_service(
+    app: FastAPI,
+    db_session: Session,
+    github_settings: Settings,
+) -> Callable[[httpx.BaseTransport], GitHubService]:
+    """Install a GitHub service backed by a mocked HTTP transport."""
+
+    def install(transport: httpx.BaseTransport) -> GitHubService:
+        service = GitHubService(
+            db_session,
+            settings=github_settings,
+            transport=transport,
+        )
+        app.dependency_overrides[get_github_service] = lambda: service
+        return service
+
+    return install

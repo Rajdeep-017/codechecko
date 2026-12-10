@@ -1,0 +1,151 @@
+# GitHub App setup
+
+This guide configures a GitHub App for CodePilot Phase 2. Phase 2 registers App installations, synchronizes repository metadata, and lists repository files/directories through read-only API calls. It does **not** use webhooks, user OAuth, or write access.
+
+## 1. Create the GitHub App
+
+1. Sign in to GitHub and open **Settings → Developer settings → GitHub Apps → New GitHub App**.
+2. Enter a name and homepage URL. For local development, the homepage can be a placeholder such as `http://127.0.0.1:8000/`.
+3. Under **Webhook**, leave **Active** unchecked. Webhooks are deferred.
+4. Under **Repository permissions**, grant:
+   - **Contents: Read-only** — required to list repository files and directories.
+   - **Metadata: Read-only** — mandatory for every GitHub App and used for installation/repository discovery.
+5. Do not grant write permissions, organization permissions, or account permissions.
+6. Choose **Only on this account** for local development unless you need organization-wide access.
+7. Create the App.
+
+The numeric **App ID** is shown on the App settings page. This is not the OAuth client ID.
+
+## 2. Generate and store the private key
+
+1. On the App settings page, under **Private keys**, select **Generate a private key**.
+2. GitHub downloads a PEM file once. Store it outside the repository when possible, for example:
+
+```text
+D:\codepilot-secrets\github-app.private-key.pem
+```
+
+Alternatively, store it in the git-ignored `secrets/` directory:
+
+```powershell
+Set-Location D:\codepilot
+New-Item -ItemType Directory -Force secrets
+# Move the downloaded key into this directory and rename it:
+# secrets\github-app.private-key.pem
+```
+
+Never commit the PEM file. The repository ignores `secrets/`, `*.pem`, and `*.key`. Restrict access to the file with operating-system permissions.
+
+## 3. Install the App
+
+1. On the App settings page, choose **Install App**.
+2. Select the account or organization and either all repositories or specific repositories.
+3. Complete the installation.
+
+The installation ID appears in the settings URL after installation:
+
+- User account: `https://github.com/settings/installations/<installation_id>`
+- Organization: `https://github.com/organizations/<org>/settings/installations/<installation_id>`
+
+A public **Setup URL** is optional for Phase 2. You can call CodePilot's local setup endpoint manually with this ID. No OAuth callback URL is required.
+
+## 4. Configure CodePilot
+
+Create the local environment file if it does not exist:
+
+```powershell
+Set-Location D:\codepilot
+Copy-Item backend\.env.example backend\.env
+```
+
+Edit `backend/.env`:
+
+```dotenv
+GITHUB_APP_ID=123456
+GITHUB_PRIVATE_KEY_PATH=../secrets/github-app.private-key.pem
+GITHUB_API_VERSION=2026-03-10
+```
+
+Notes:
+
+- `GITHUB_APP_ID` is the numeric App ID, not the client ID.
+- Relative private-key paths are resolved against `backend/`, so `../secrets/...` points to `D:\codepilot\secrets\...`. An absolute Windows path also works.
+- The application starts without GitHub credentials. GitHub endpoints return HTTP 503 until both the App ID and a readable key are configured.
+- The key is read only when a GitHub request is made. It is never returned by the API or written to logs.
+
+## 5. Register and synchronize
+
+Start the backend:
+
+```powershell
+Set-Location D:\codepilot\backend
+..\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Register the installation (replace `555` with the real installation ID):
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/api/v1/github/setup?installation_id=555&setup_action=install" `
+  -Method Get
+```
+
+Expected result: a confirmation message and an installation record with `status: "active"`.
+
+Synchronize its repositories:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/api/v1/github/installations/555/sync" `
+  -Method Post
+```
+
+The response counts fetched, created, updated, and deactivated repositories. Run sync again whenever repository access changes.
+
+List saved repositories:
+
+```powershell
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/api/v1/github/repositories?limit=50&offset=0" `
+  -Method Get
+```
+
+Inspect a repository's root or a subdirectory:
+
+```powershell
+$repositoryId = "<repository UUID from the list response>"
+Invoke-RestMethod `
+  -Uri "http://127.0.0.1:8000/api/v1/github/repositories/$repositoryId/contents?path=src" `
+  -Method Get
+```
+
+## 6. Verify the configuration
+
+- `GET /api/v1/github/installations` should include the installation.
+- `GET /api/v1/github/repositories` should include synchronized repositories.
+- A contents request should return metadata entries only, with no file body.
+- If setup returns HTTP 503, the App ID or private key path is missing or invalid.
+- If setup returns HTTP 404, GitHub did not recognize the installation for this App. Confirm the installation ID, account, and App.
+- If GitHub returns a rate limit, the API responds with HTTP 429 and a `Retry-After` header when available.
+- If the installation is suspended, it is stored with `status: "suspended"` and sync returns HTTP 409. Unsuspend it in GitHub, then run setup/sync again.
+
+## Security and operations
+
+- **Read-only:** the installation token explicitly requests `Contents: read`. The App itself should not have write or administration permissions.
+- **Tokens:** installation tokens are held in memory for one request flow, never persisted, and never included in responses or logs. GitHub expires them automatically.
+- **JWT:** the App JWT uses RS256, a 9-minute expiry, and a 60-second backdated `iat` to tolerate clock skew.
+- **Network:** the GitHub client always uses `https://api.github.com`, has connect/read timeouts, and does not follow redirects.
+- **No execution:** CodePilot discards any file body returned by GitHub, never executes repository code, and never persists repository content in Phase 2.
+- **Authentication:** Phase 2 API endpoints are not user-authenticated. Do not expose them to the public internet until an authentication layer is added. Restrict them to localhost or a trusted network.
+- **Key rotation:** generate a new private key in GitHub, update `GITHUB_PRIVATE_KEY_PATH`, restart the backend, verify the endpoints, then delete the old key in GitHub. If a key is exposed, revoke it immediately.
+- **Permission changes:** after changing repository permissions in the GitHub App settings, installation owners may need to approve the update. Run setup and sync again.
+- **Uninstall:** uninstalling the App makes GitHub verification fail. A subsequent setup call marks the local installation deleted and deactivates its repositories.
+
+## Permission rationale
+
+| Permission | Access | Why |
+| --- | --- | --- |
+| Contents | Read-only | List file/directory metadata and inspect repository structure |
+| Metadata | Read-only | Discover installation repositories and repository metadata; mandatory for all Apps |
+
+No other permissions are needed for Phase 2.
