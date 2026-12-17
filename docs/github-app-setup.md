@@ -1,14 +1,20 @@
 # GitHub App setup
 
-This guide configures a GitHub App for CodePilot Phase 2. Phase 2 registers App installations, synchronizes repository metadata, and lists repository files/directories through read-only API calls. It does **not** use webhooks, user OAuth, or write access.
+This guide configures a GitHub App for CodePilot Phase 2 and Phase 3. Phase 2 registers App installations, synchronizes repository metadata, and lists repository files/directories through read-only API calls. Phase 3 receives verified webhook deliveries. It does **not** use user OAuth or write access.
+
+For webhook delivery testing, tunnel setup, and event inspection, see [webhooks.md](webhooks.md).
 
 ## 1. Create the GitHub App
 
 1. Sign in to GitHub and open **Settings → Developer settings → GitHub Apps → New GitHub App**.
 2. Enter a name and homepage URL. For local development, the homepage can be a placeholder such as `http://127.0.0.1:8000/`.
-3. Under **Webhook**, leave **Active** unchecked. Webhooks are deferred.
+3. Under **Webhook**, leave **Active** unchecked for now. It is configured after installation.
 4. Under **Repository permissions**, grant:
    - **Contents: Read-only** — required to list repository files and directories.
+   - **Issues: Read-only** — required for `issues` and `issue_comment` webhooks.
+   - **Pull requests: Read-only** — required for `pull_request` webhooks.
+   - **Actions: Read-only** — required for `workflow_run` webhooks.
+   - **Checks: Read-only** — required for `check_run` and `check_suite` webhooks.
    - **Metadata: Read-only** — mandatory for every GitHub App and used for installation/repository discovery.
 5. Do not grant write permissions, organization permissions, or account permissions.
 6. Choose **Only on this account** for local development unless you need organization-wide access.
@@ -47,9 +53,27 @@ The installation ID appears in the settings URL after installation:
 - User account: `https://github.com/settings/installations/<installation_id>`
 - Organization: `https://github.com/organizations/<org>/settings/installations/<installation_id>`
 
-A public **Setup URL** is optional for Phase 2. You can call CodePilot's local setup endpoint manually with this ID. No OAuth callback URL is required.
+A public **Setup URL** is optional for Phase 2. You can call CodePilot's local setup endpoint manually with this ID. No OAuth callback URL is required. The webhook URL is separate and is configured in the next step.
 
-## 4. Configure CodePilot
+## 4. Configure the webhook
+
+1. Generate a strong secret using the instructions in [webhooks.md](webhooks.md#1-generate-a-webhook-secret).
+2. On the App settings page, under **Webhook**, select **Active**.
+3. Set **Webhook URL** to `https://<public-host>/api/v1/webhooks/github`.
+4. Paste the same secret into **Secret**.
+5. Under **Subscribe to events**, select:
+   - Issues
+   - Issue comment
+   - Workflow run
+   - Check run
+   - Check suite
+   - Pull request
+6. Save the App changes.
+7. If GitHub shows a pending permission request for the installation, approve it.
+
+Local HTTPS tunnel instructions for Windows are in [webhooks.md](webhooks.md#4-expose-local-fastapi-with-an-https-tunnel-on-windows).
+
+## 5. Configure CodePilot
 
 Create the local environment file if it does not exist:
 
@@ -64,6 +88,8 @@ Edit `backend/.env`:
 GITHUB_APP_ID=123456
 GITHUB_PRIVATE_KEY_PATH=../secrets/github-app.private-key.pem
 GITHUB_API_VERSION=2026-03-10
+GITHUB_WEBHOOK_SECRET=<strong-random-secret>
+WEBHOOK_MAX_PAYLOAD_BYTES=26214400
 ```
 
 Notes:
@@ -72,8 +98,10 @@ Notes:
 - Relative private-key paths are resolved against `backend/`, so `../secrets/...` points to `D:\codepilot\secrets\...`. An absolute Windows path also works.
 - The application starts without GitHub credentials. GitHub endpoints return HTTP 503 until both the App ID and a readable key are configured.
 - The key is read only when a GitHub request is made. It is never returned by the API or written to logs.
+- If `GITHUB_WEBHOOK_SECRET` is empty, the webhook endpoint fails closed with HTTP 503. Keep it identical to the GitHub App webhook secret.
+- The secret is a `SecretStr`; it is never returned by the API or written to logs.
 
-## 5. Register and synchronize
+## 6. Register and synchronize
 
 Start the backend:
 
@@ -119,25 +147,35 @@ Invoke-RestMethod `
   -Method Get
 ```
 
-## 6. Verify the configuration
+## 7. Verify the configuration
 
 - `GET /api/v1/github/installations` should include the installation.
 - `GET /api/v1/github/repositories` should include synchronized repositories.
 - A contents request should return metadata entries only, with no file body.
+- GitHub's **Recent Deliveries** should show a successful `ping` and successful event deliveries.
+- `GET /api/v1/webhooks/events` should include stored events; `GET /api/v1/webhooks/events/{event_id}/payload` should return the verified payload.
+- A repeated GitHub delivery should return HTTP 200 with `"duplicate": true`.
+- If the webhook returns HTTP 503, `GITHUB_WEBHOOK_SECRET` is empty.
+- If the webhook returns HTTP 401, the CodePilot secret and GitHub webhook secret do not match, or the request body was modified in transit.
 - If setup returns HTTP 503, the App ID or private key path is missing or invalid.
 - If setup returns HTTP 404, GitHub did not recognize the installation for this App. Confirm the installation ID, account, and App.
+- If sync returns HTTP 422 with the safe detail `GitHub rejected the request.`, the App likely lacks **Contents: Read-only**. Grant the permission, approve the permission update for the installation if GitHub prompts, restart the backend, and retry.
+- If sync succeeds but reports `fetched: 0`, the installation has no repository access. Update the installation's repository access, then retry.
 - If GitHub returns a rate limit, the API responds with HTTP 429 and a `Retry-After` header when available.
 - If the installation is suspended, it is stored with `status: "suspended"` and sync returns HTTP 409. Unsuspend it in GitHub, then run setup/sync again.
 
 ## Security and operations
 
-- **Read-only:** the installation token explicitly requests `Contents: read`. The App itself should not have write or administration permissions.
+- **Read-only:** the installation token explicitly requests `Contents: read`. The App itself should have only read permissions.
 - **Tokens:** installation tokens are held in memory for one request flow, never persisted, and never included in responses or logs. GitHub expires them automatically.
 - **JWT:** the App JWT uses RS256, a 9-minute expiry, and a 60-second backdated `iat` to tolerate clock skew.
 - **Network:** the GitHub client always uses `https://api.github.com`, has connect/read timeouts, and does not follow redirects.
-- **No execution:** CodePilot discards any file body returned by GitHub, never executes repository code, and never persists repository content in Phase 2.
-- **Authentication:** Phase 2 API endpoints are not user-authenticated. Do not expose them to the public internet until an authentication layer is added. Restrict them to localhost or a trusted network.
+- **No execution:** CodePilot discards any file body returned by GitHub, never executes repository code, and never persists repository content.
+- **Webhook verification:** the raw request body is authenticated with HMAC-SHA256 before JSON parsing. The webhook secret is never returned or logged, and SHA-1 is not accepted.
+- **Webhook data:** unknown event types/actions are stored as ignored; webhook payloads never create repository or installation records automatically.
+- **Authentication:** Phase 2 and Phase 3 API endpoints are not user-authenticated. Do not expose them to the public internet until an authentication and tenant-authorization layer is added. Restrict them to localhost or a trusted network. A tunnel exposes them; stop the tunnel when finished.
 - **Key rotation:** generate a new private key in GitHub, update `GITHUB_PRIVATE_KEY_PATH`, restart the backend, verify the endpoints, then delete the old key in GitHub. If a key is exposed, revoke it immediately.
+- **Webhook secret rotation:** generate a new secret, update GitHub and `GITHUB_WEBHOOK_SECRET`, restart the backend, and verify a new delivery. During rotation, deliveries signed with the old secret will be rejected.
 - **Permission changes:** after changing repository permissions in the GitHub App settings, installation owners may need to approve the update. Run setup and sync again.
 - **Uninstall:** uninstalling the App makes GitHub verification fail. A subsequent setup call marks the local installation deleted and deactivates its repositories.
 
@@ -147,5 +185,9 @@ Invoke-RestMethod `
 | --- | --- | --- |
 | Contents | Read-only | List file/directory metadata and inspect repository structure |
 | Metadata | Read-only | Discover installation repositories and repository metadata; mandatory for all Apps |
+| Issues | Read-only | Receive `issues` and `issue_comment` webhook events |
+| Pull requests | Read-only | Receive `pull_request` webhook events |
+| Actions | Read-only | Receive `workflow_run` webhook events |
+| Checks | Read-only | Receive `check_run` and `check_suite` webhook events |
 
-No other permissions are needed for Phase 2.
+No write permissions are needed. GitHub App event subscriptions are configured separately under **Webhook → Subscribe to events**; see [webhooks.md](webhooks.md).

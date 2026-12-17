@@ -25,6 +25,11 @@ from app.services.github_service import (
     RepositoryInactiveError,
     RepositoryNotFoundError,
 )
+from app.services.webhook_service import (
+    WebhookEventNotFoundError,
+    WebhookServiceError,
+    WebhookStorageError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +57,11 @@ GITHUB_SERVICE_ERROR_RESPONSES: dict[type[GitHubServiceError], tuple[int, str]] 
     RepositoryNotFoundError: (404, "Repository not found."),
     RepositoryInactiveError: (409, "Repository is not active."),
     InvalidRepositoryPathError: (400, "Invalid repository path."),
+}
+
+WEBHOOK_SERVICE_ERROR_RESPONSES: dict[type[WebhookServiceError], tuple[int, str]] = {
+    WebhookEventNotFoundError: (404, "Webhook event not found."),
+    WebhookStorageError: (500, "Webhook event could not be stored."),
 }
 
 
@@ -231,6 +241,27 @@ def create_app(*, initialize_database: bool = True) -> FastAPI:
         )
         logger.info(
             "GitHub service error: %s path=%s [request_id=%s]",
+            type(exc).__name__,
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=response_status,
+            content={"detail": detail},
+        )
+
+    @application.exception_handler(WebhookServiceError)
+    async def webhook_service_error_handler(
+        request: Request,
+        exc: WebhookServiceError,
+    ) -> JSONResponse:
+        """Map webhook business-rule failures to safe API responses."""
+        response_status, detail = WEBHOOK_SERVICE_ERROR_RESPONSES.get(
+            type(exc),
+            (400, "Webhook request could not be completed."),
+        )
+        logger.info(
+            "Webhook service error: %s path=%s [request_id=%s]",
             type(exc).__name__,
             request.url.path,
             getattr(request.state, "request_id", "unknown"),

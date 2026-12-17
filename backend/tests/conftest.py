@@ -13,6 +13,8 @@ os.environ["APP_NAME"] = "CodePilot"
 os.environ["APP_ENV"] = "test"
 os.environ["DEBUG"] = "false"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+os.environ["GITHUB_WEBHOOK_SECRET"] = "test-webhook-secret-value"
+os.environ["WEBHOOK_MAX_PAYLOAD_BYTES"] = "26214400"
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
@@ -154,3 +156,9 @@ def override_github_service(
         return service
 
     return install
+
+
+@pytest.fixture()
+def webhook_secret(app: FastAPI) -> str:
+    """Return the configured test webhook secret for signing payloads."""
+    return app.state.settings.github_webhook_secret.get_secret_value()

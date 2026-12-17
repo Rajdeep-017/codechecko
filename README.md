@@ -4,8 +4,9 @@ CodePilot is an AI-powered software maintenance platform. This repository curren
 
 - **Phase 1:** the modular FastAPI foundation, centralized configuration, SQLite persistence, structured logging, health checks, and an isolated test suite.
 - **Phase 2:** GitHub App authentication, installation registration, repository synchronization, and read-only repository inspection APIs.
+- **Phase 3:** verified GitHub webhook ingestion, idempotent delivery storage, event metadata extraction, repository association, and event inspection APIs.
 
-> **Scope:** Phase 2 stops at GitHub App access and repository metadata. Webhooks, user OAuth, AI analysis, code generation, sandboxed execution, commits, pull requests, billing, and the frontend are intentionally deferred.
+> **Scope:** Phase 3 stops at receiving, verifying, and storing GitHub events. AI investigation, code modification, code generation, sandboxed execution, commits, pull requests, billing, and the frontend are intentionally deferred.
 
 ## Technology stack
 
@@ -15,6 +16,7 @@ CodePilot is an AI-powered software maintenance platform. This repository curren
 - Pydantic v2 + Pydantic Settings
 - PyJWT (`RS256`) + cryptography for GitHub App authentication
 - HTTPX for GitHub REST API calls
+- Python standard-library HMAC-SHA256 for webhook verification
 - Pytest + FastAPI TestClient
 - Groq SDK (installed for later phases)
 
@@ -33,7 +35,8 @@ codepilot/
 │   │   │       ├── router.py
 │   │   │       └── endpoints/
 │   │   │           ├── __init__.py
-│   │   │           └── github.py
+│   │   │           ├── github.py
+│   │   │           └── webhooks.py
 │   │   ├── core/
 │   │   │   ├── __init__.py
 │   │   │   ├── config.py
@@ -47,26 +50,33 @@ codepilot/
 │   │   │   └── github/
 │   │   │       ├── __init__.py
 │   │   │       ├── auth.py
-│   │   │       └── client.py
+│   │   │       ├── client.py
+│   │   │       └── webhook_verification.py
 │   │   ├── models/
 │   │   │   ├── __init__.py
 │   │   │   ├── user.py
 │   │   │   ├── github_installation.py
-│   │   │   └── repository.py
+│   │   │   ├── repository.py
+│   │   │   └── webhook_event.py
 │   │   ├── schemas/
 │   │   │   ├── __init__.py
 │   │   │   ├── health.py
-│   │   │   └── github.py
+│   │   │   ├── github.py
+│   │   │   └── webhook.py
 │   │   └── services/
 │   │       ├── __init__.py
-│   │       └── github_service.py
+│   │       ├── github_service.py
+│   │       └── webhook_service.py
 │   ├── tests/
 │   │   ├── conftest.py
 │   │   ├── test_database.py
 │   │   ├── test_health.py
 │   │   ├── test_github_auth.py
 │   │   ├── test_github_client.py
-│   │   └── test_github_endpoints.py
+│   │   ├── test_github_endpoints.py
+│   │   ├── test_webhook_verification.py
+│   │   ├── test_webhook_endpoints.py
+│   │   └── test_webhook_database.py
 │   ├── .env.example
 │   ├── .gitignore
 │   ├── pytest.ini
@@ -75,7 +85,8 @@ codepilot/
 ├── infrastructure/
 ├── docs/
 │   ├── architecture.md
-│   └── github-app-setup.md
+│   ├── github-app-setup.md
+│   └── webhooks.md
 ├── .gitignore
 ├── README.md
 ├── pytest.ini
@@ -99,8 +110,12 @@ Configuration is managed by `backend/app/core/config.py` using Pydantic Settings
 | `GITHUB_APP_ID` | empty | Numeric GitHub App ID |
 | `GITHUB_PRIVATE_KEY_PATH` | empty | Path to the GitHub App PEM private key |
 | `GITHUB_API_VERSION` | `2026-03-10` | Value sent in `X-GitHub-Api-Version` |
+| `GITHUB_WEBHOOK_SECRET` | empty | Shared HMAC-SHA256 secret for GitHub webhook deliveries |
+| `WEBHOOK_MAX_PAYLOAD_BYTES` | `26214400` | Maximum webhook body buffered in memory (25 MiB) |
 
 Relative SQLite paths and relative private-key paths are resolved against `backend/` with `pathlib`, so behavior does not depend on the shell's working directory. The default database is `backend/codepilot.db`.
+
+`GITHUB_WEBHOOK_SECRET` uses `SecretStr`. It is never returned by the API or logged. If it is empty, the webhook endpoint fails closed with HTTP 503. `WEBHOOK_MAX_PAYLOAD_BYTES` must be positive and is capped at 100 MiB to bound memory use. Keep the value configured in CodePilot identical to the secret configured in the GitHub App's webhook settings.
 
 `GROQ_API_KEY` uses `SecretStr`. When `APP_ENV=production`, startup validation requires `DEBUG=false` and a non-empty `GROQ_API_KEY`.
 
@@ -124,20 +139,23 @@ If the virtual environment already exists, reuse it and skip the creation comman
 
 ### Configure the GitHub App
 
-1. Create a GitHub App and grant **Contents: Read-only**. Repository metadata access is always included.
+1. Create a GitHub App and grant the read-only repository permissions listed in [docs/github-app-setup.md](docs/github-app-setup.md). Repository metadata access is always included.
 2. Generate a private key and store it outside the repository, or in the git-ignored `secrets/` directory.
-3. Put the App ID and key path in `backend/.env`:
+3. Put the App ID, key path, and webhook secret in `backend/.env`:
 
 ```dotenv
 GITHUB_APP_ID=123456
 GITHUB_PRIVATE_KEY_PATH=../secrets/github-app.private-key.pem
 GITHUB_API_VERSION=2026-03-10
+GITHUB_WEBHOOK_SECRET=<strong-random-secret>
+WEBHOOK_MAX_PAYLOAD_BYTES=26214400
 ```
 
 4. Install the App on the account or organization whose repositories CodePilot should inspect.
 5. Call the setup endpoint with the installation ID to verify and register it.
+6. Activate the App webhook, set its URL to `https://<public-host>/api/v1/webhooks/github`, enter the same secret, and subscribe to the events listed in [docs/webhooks.md](docs/webhooks.md).
 
-Full instructions, including permissions and key rotation, are in [docs/github-app-setup.md](docs/github-app-setup.md).
+Full instructions, including permissions, event subscriptions, and key rotation, are in [docs/github-app-setup.md](docs/github-app-setup.md). Local tunnel and delivery testing steps are in [docs/webhooks.md](docs/webhooks.md).
 
 `.gitignore` excludes `.env`, `secrets/`, `*.pem`, and `*.key`. Keep production keys outside the source tree and restrict their file permissions.
 
@@ -176,10 +194,16 @@ The SQLite schema is created on startup from SQLAlchemy metadata. Requests close
 | `GET` | `/api/v1/github/repositories` | List locally saved repositories with pagination |
 | `GET` | `/api/v1/github/repositories/{repository_id}` | Get one saved repository |
 | `GET` | `/api/v1/github/repositories/{repository_id}/contents?path=` | List repository file/directory metadata |
+| `POST` | `/api/v1/webhooks/github` | Receive, verify, and store a GitHub webhook delivery |
+| `GET` | `/api/v1/webhooks/events` | List stored webhook events with filters and pagination |
+| `GET` | `/api/v1/webhooks/events/{event_id}` | Get stored webhook event metadata |
+| `GET` | `/api/v1/webhooks/events/{event_id}/payload` | Get the stored verified webhook payload |
 
 GitHub setup accepts `installation_id` (positive integer) and `setup_action` (`install`, `update`, or `delete`; default `install`). The installation is verified against GitHub before it is stored. A deleted or unverifiable installation is marked inactive locally; suspended installations are stored with `status: "suspended"` and cannot be synchronized.
 
 Repository listing accepts `limit` (1–100, default 50) and `offset` (default 0). Repository inspection validates the requested path, rejects traversal, and returns file/directory metadata only. Any file body returned by GitHub is discarded; content is never returned to clients, persisted, or executed.
+
+Webhook ingestion requires `X-GitHub-Delivery`, `X-GitHub-Event`, and `X-Hub-Signature-256`. The raw body is verified with HMAC-SHA256 before JSON parsing. Duplicate delivery IDs return HTTP 200 with `"duplicate": true` and do not create another row. Event listing accepts `event_type`, `processing_status`, `repository_github_id`, `delivery_id`, `limit` (1–100, default 50), and `offset` (default 0).
 
 ### Endpoint examples
 
@@ -263,6 +287,65 @@ Repository listing accepts `limit` (1–100, default 50) and `offset` (default 0
 
 Responses include an `X-Request-ID` header. A valid client-supplied request ID is preserved; otherwise one is generated.
 
+`POST /api/v1/webhooks/github`
+
+```text
+X-GitHub-Delivery: 72d3162e-cc78-11e3-81ab-4c9367dc0958
+X-GitHub-Event: issues
+X-Hub-Signature-256: sha256=<computed-digest>
+Content-Type: application/json
+```
+
+```json
+{
+  "success": true,
+  "message": "Webhook received",
+  "delivery_id": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+  "duplicate": false
+}
+```
+
+`GET /api/v1/webhooks/events?event_type=issues&processing_status=received&limit=50&offset=0`
+
+```json
+{
+  "items": [
+    {
+      "id": "6b6f8f7e-2a74-4e75-9f7e-2d4f7e5d8a12",
+      "delivery_id": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+      "event_type": "issues",
+      "action": "opened",
+      "conclusion": null,
+      "installation_id": 555,
+      "repository_github_id": 1001,
+      "repository_full_name": "octo-org/demo",
+      "repository_id": "9f5f2f2f-6c0a-4f2e-8f30-2d7f1a9b4c21",
+      "sender_login": "octocat",
+      "processing_status": "received",
+      "received_at": "2026-12-11T00:00:00Z",
+      "processed_at": null,
+      "error_message": null
+    }
+  ],
+  "total": 1,
+  "limit": 50,
+  "offset": 0
+}
+```
+
+The payload endpoint returns the verified JSON separately:
+
+```json
+{
+  "event_id": "6b6f8f7e-2a74-4e75-9f7e-2d4f7e5d8a12",
+  "delivery_id": "72d3162e-cc78-11e3-81ab-4c9367dc0958",
+  "event_type": "issues",
+  "payload": {
+    "action": "opened"
+  }
+}
+```
+
 ### Error responses
 
 | Status | Meaning |
@@ -276,6 +359,18 @@ Responses include an `X-Request-ID` header. A valid client-supplied request ID i
 | `503` | GitHub App configuration missing or invalid |
 
 GitHub error bodies, tokens, keys, and tracebacks are never returned to clients.
+
+Webhook errors are deliberately small and do not echo the body or secret:
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Missing required header, malformed JSON, or non-object JSON |
+| `401` | Invalid `X-Hub-Signature-256` value |
+| `413` | Payload exceeds `WEBHOOK_MAX_PAYLOAD_BYTES` |
+| `500` | Verified event could not be stored |
+| `503` | `GITHUB_WEBHOOK_SECRET` is not configured |
+
+Duplicate deliveries return `200` with `"duplicate": true`. Unknown event types or actions are stored with `processing_status: "ignored"` rather than rejected.
 
 ## Run the tests
 
@@ -295,6 +390,8 @@ Tests create a temporary file-backed SQLite database per test, create the schema
 
 GitHub tests use `httpx.MockTransport` and a temporary RSA key pair, so they never need real GitHub credentials or network access. They cover App JWT claims, missing/invalid keys, installation-token requests, headers, pagination, error classification, setup registration, duplicate prevention, synchronization, deactivation, listing, details, contents, path traversal, and configuration failures.
 
+Webhook tests use synthetic signed payloads and a temporary SQLite database. They cover GitHub's documented signature vector, valid/invalid/modified signatures, missing headers and secrets, malformed and oversized payloads, duplicate deliveries, all supported event/action families, workflow/check conclusions, unknown events and actions, repository association, unresolved repositories, storage failures, filtering, pagination, metadata retrieval, and separate payload retrieval.
+
 Starlette's current `TestClient` transport uses `httpx2`; `httpx` remains the application's HTTP client dependency for GitHub integration.
 
 ## Validation performed
@@ -305,8 +402,12 @@ On 2026-12-11, with Python 3.12.0 on Windows:
 - The application started under Uvicorn without GitHub credentials or import/startup errors.
 - Root, health, and database health endpoints returned HTTP 200 with the expected JSON over a real HTTP server.
 - GitHub setup returned a safe HTTP 503 when credentials were absent.
-- SQLite tables created: `users`, `github_installations`, and `repositories`.
-- Pytest result: **46 passed**.
+- A live GitHub App flow completed setup, installation-token exchange, repository synchronization, listing, details, root/subdirectory contents, traversal rejection, duplicate setup prevention, and idempotent re-sync. The live run used a temporary SQLite database; the development database was not modified.
+- Webhook signature verification passed GitHub's documented sample test vector and synthetic malformed/oversized/duplicate delivery cases.
+- A live Uvicorn webhook smoke test completed 16 HTTP and log-safety checks, including invalid-signature rejection, missing-header rejection, malformed JSON rejection, valid storage, duplicate replay, unknown-event handling, filtering, details, separate payload retrieval, and secret/token/payload logging checks. It used a temporary SQLite database; the development database was not modified.
+- SQLite tables created: `users`, `github_installations`, `repositories`, and `webhook_events`.
+- No new third-party dependencies were required for Phase 3; HMAC verification uses the Python standard library.
+- Pytest result: **100 passed**.
 
 ## Architecture notes
 
@@ -314,6 +415,10 @@ On 2026-12-11, with Python 3.12.0 on Windows:
 - Route handlers stay thin. `services/github_service.py` owns registration, synchronization, duplicate prevention, persistence, and inspection rules.
 - `integrations/github/auth.py` creates short-lived RS256 App JWTs and exchanges them for installation tokens. Tokens live only in memory, are never persisted, and are excluded from repr output.
 - `integrations/github/client.py` uses a fixed `https://api.github.com` base URL, a shared header set, HTTPX timeouts, disabled redirects, pagination, and typed, sanitized errors.
+- `integrations/github/webhook_verification.py` verifies the unmodified raw request body with HMAC-SHA256 and `hmac.compare_digest`. Missing or malformed signatures and empty secrets are rejected; SHA-1 fallback is not supported.
+- `services/webhook_service.py` extracts optional metadata defensively, classifies supported events/actions, extracts workflow/check conclusions, matches repositories by GitHub numeric ID, and stores deliveries idempotently.
+- `WebhookEvent` uses a UUID primary key, a unique indexed `delivery_id`, indexed event type/processing status/received time/repository fields, a nullable internal repository foreign key, and a JSON payload column. Allowed statuses are `received`, `ignored`, `processed`, and `failed`.
+- Unknown events and unsupported actions are stored as `ignored` instead of being rejected. Missing repository or installation data remains null. Webhook data never creates repository or installation records automatically.
 - App JWT claim timestamps are backdated by 60 seconds and expire after 9 minutes, within GitHub's 10-minute limit.
 - Installation tokens explicitly request **Contents: Read-only** to reduce accessible scope.
 - Installation tokens are requested only when needed and are never logged. Installation registration and synchronization use separate clients.
@@ -323,9 +428,11 @@ On 2026-12-11, with Python 3.12.0 on Windows:
 - The GitHub client exposes 401/403/404/422/429/5xx/network failures as safe categories. Raw GitHub response bodies never reach clients.
 - Repository paths reject NUL bytes, backslashes, traversal segments, and empty segments. Absolute URLs and arbitrary outbound hosts cannot be supplied.
 - Repository contents are reduced to metadata. CodePilot discards any file body GitHub returns, never executes repository code, and never persists repository content.
+- Webhook bodies are size-limited while streaming, verified before parsing, and never logged in full. The webhook secret is a `SecretStr` and is never returned. Delivery handling performs no AI analysis, repository execution, or background work.
+- Webhook event APIs are development endpoints without user authentication or tenant authorization. Do not expose them publicly until an authentication and authorization layer is added.
 
-See [docs/architecture.md](docs/architecture.md) for more detail and [docs/github-app-setup.md](docs/github-app-setup.md) for GitHub App setup.
+See [docs/architecture.md](docs/architecture.md) for more detail, [docs/github-app-setup.md](docs/github-app-setup.md) for GitHub App setup, and [docs/webhooks.md](docs/webhooks.md) for webhook configuration and local testing.
 
 ## Out of scope
 
-Webhooks, user OAuth, AI/Groq calls, LangGraph agents, vector search, code generation or analysis, sandboxed execution, commits, pull requests, billing, and the frontend remain deferred to later phases.
+User OAuth, AI/Groq calls, LangGraph agents, vector search, code generation or analysis, sandboxed execution, commits, pull requests, billing, and the frontend remain deferred to later phases.

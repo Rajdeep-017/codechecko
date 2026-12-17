@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 ENV_FILE = BACKEND_DIR / ".env"
 SQLITE_URL_PREFIX = "sqlite:///"
+MAX_WEBHOOK_PAYLOAD_BYTES = 104_857_600
 
 
 class Settings(BaseSettings):
@@ -36,6 +37,8 @@ class Settings(BaseSettings):
     github_app_id: int | None = None
     github_private_key_path: Path | None = None
     github_api_version: str = "2026-03-10"
+    github_webhook_secret: SecretStr = SecretStr("")
+    webhook_max_payload_bytes: int = 26_214_400
 
     @field_validator("database_url")
     @classmethod
@@ -90,6 +93,29 @@ class Settings(BaseSettings):
         if not cleaned:
             raise ValueError("GITHUB_API_VERSION must not be empty.")
         return cleaned
+
+    @field_validator("github_webhook_secret", mode="before")
+    @classmethod
+    def normalize_github_webhook_secret(cls, value: object) -> SecretStr:
+        """Keep the webhook secret redacted and remove accidental padding."""
+        if isinstance(value, SecretStr):
+            return value
+        if value is None:
+            return SecretStr("")
+        return SecretStr(str(value).strip())
+
+    @field_validator("webhook_max_payload_bytes")
+    @classmethod
+    def validate_webhook_payload_size(cls, value: int) -> int:
+        """Bound webhook body buffering to a safe configurable maximum."""
+        if value < 1:
+            raise ValueError("WEBHOOK_MAX_PAYLOAD_BYTES must be positive.")
+        if value > MAX_WEBHOOK_PAYLOAD_BYTES:
+            raise ValueError(
+                "WEBHOOK_MAX_PAYLOAD_BYTES must not exceed "
+                f"{MAX_WEBHOOK_PAYLOAD_BYTES}."
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> Self:

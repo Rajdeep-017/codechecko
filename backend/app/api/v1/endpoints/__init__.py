@@ -1,1 +1,1 @@
-"""GitHub App API endpoints."""
+"""HTTP endpoint packages for GitHub and webhook APIs."""

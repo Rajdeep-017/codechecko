@@ -2,7 +2,7 @@
 
 ## Goal
 
-CodePilot builds a production-minded foundation that can grow from repository inspection into AI-assisted maintenance. Phase 1 established the application, persistence, configuration, logging, health checks, and test isolation. Phase 2 adds GitHub App authentication, verified installation registration, repository synchronization, and read-only repository inspection without rewriting the Phase 1 structure.
+CodePilot builds a production-minded foundation that can grow from repository inspection into AI-assisted maintenance. Phase 1 established the application, persistence, configuration, logging, health checks, and test isolation. Phase 2 adds GitHub App authentication, verified installation registration, repository synchronization, and read-only repository inspection without rewriting the Phase 1 structure. Phase 3 adds signed GitHub webhook ingestion, idempotent delivery storage, defensive event metadata extraction, local repository association, and event inspection APIs.
 
 ## Layering
 
@@ -10,12 +10,17 @@ CodePilot builds a production-minded foundation that can grow from repository in
 app/main.py                          Application factory, lifespan, middleware, error mapping
 app/api/v1/router.py                 Versioned API composition
 app/api/v1/endpoints/github.py       Thin GitHub HTTP handlers and dependency wiring
+app/api/v1/endpoints/webhooks.py     Raw-body webhook verification and event APIs
 app/services/github_service.py       Registration, synchronization, persistence, inspection rules
+app/services/webhook_service.py      Webhook metadata extraction, association, idempotent storage
 app/integrations/github/auth.py      App JWT generation and installation-token exchange
 app/integrations/github/client.py    Fixed-host GitHub REST client and safe error types
-app/schemas/github.py                Request/response contracts
+app/integrations/github/webhook_verification.py  Raw-body HMAC-SHA256 verification
+app/schemas/github.py                GitHub request/response contracts
+app/schemas/webhook.py               Webhook delivery and event contracts
 app/models/github_installation.py    Installation persistence model
 app/models/repository.py             Repository persistence model
+app/models/webhook_event.py          Webhook delivery persistence model
 app/models/user.py                   Phase 1 user model (unchanged)
 app/db/session.py                    Engine, session factory, get_db, init_db
 app/db/base.py                       Declarative base
@@ -32,6 +37,8 @@ Dependencies point inward: routes depend on services, schemas, and the database 
 3. The service performs business validation and persistence. GitHub calls happen only after local state and configuration checks.
 4. Typed domain errors are converted to safe HTTP responses by application exception handlers.
 5. The session is always closed; the engine is disposed during application shutdown.
+
+Webhook requests follow a stricter path. The route validates required GitHub headers, enforces a size limit while streaming, reads the raw body, verifies HMAC-SHA256, and only then parses JSON. The verified payload is passed to `WebhookService`, which stores it idempotently and associates it with an existing repository when possible. No AI, code execution, or background work happens in the request.
 
 The application factory accepts `initialize_database=False`, which lets tests disable metadata creation while still exercising lifespan startup and shutdown. `init_db()` imports the model registry before `Base.metadata.create_all()`.
 
@@ -68,6 +75,39 @@ Design decisions:
 
 Repository paths are normalized and validated before URL construction. NUL bytes, backslashes, `.`/`..` segments, and empty segments are rejected. Owner and repository names are percent-encoded as single path segments. Directory responses are reduced to metadata. Single-file responses are also reduced to metadata; GitHub's optional `content` field is discarded and is never returned, persisted, or executed.
 
+## GitHub webhook ingestion
+
+`POST /api/v1/webhooks/github` is intentionally separate from the GitHub REST endpoints because it authenticates the request body rather than calling GitHub:
+
+1. Validate `X-GitHub-Delivery`, `X-GitHub-Event`, and `X-Hub-Signature-256`.
+2. Reject requests without a configured webhook secret with HTTP 503.
+3. Enforce `WEBHOOK_MAX_PAYLOAD_BYTES` from `Content-Length` and again while reading the stream.
+4. Read the original raw bytes. FastAPI does not parse the body first.
+5. Verify `sha256=<hex_digest>` with HMAC-SHA256, the configured secret, and `hmac.compare_digest`. Malformed, modified, or incorrectly signed values are rejected with HTTP 401; a missing required signature header is rejected with HTTP 400.
+6. Parse the verified body as JSON and require an object. Malformed JSON is rejected with HTTP 400.
+7. Delegate to `WebhookService.store_webhook_event`.
+
+`webhook_verification.verify_github_signature` uses only `hashlib` and `hmac`, supports only `sha256=`, and never logs or returns secret material.
+
+`WebhookService` extracts optional fields defensively because event payloads vary. Supported families are:
+
+| Event | Supported actions | Extra metadata |
+| --- | --- | --- |
+| `issues` | `opened`, `edited`, `closed`, `reopened`, `assigned`, `labeled` | — |
+| `issue_comment` | `created`, `edited`, `deleted` | — |
+| `workflow_run` | `requested`, `in_progress`, `completed` | conclusion for `completed` |
+| `check_run` | `created`, `rerequested`, `completed` | conclusion for `completed` |
+| `check_suite` | `requested`, `rerequested`, `completed` | conclusion for `completed` |
+| `pull_request` | `opened`, `synchronize`, `reopened`, `closed`, `edited` | — |
+
+Recognized events start as `received` with a null `processed_at`. Unknown event types, unknown actions, and known events with no action are stored as `ignored` with `processed_at` set at ingestion. They are never rejected merely because GitHub adds new values.
+
+Repository association uses only `payload.repository.id` matched against `repositories.github_repository_id`. If found, the internal repository UUID is stored. The numeric GitHub ID, full name, installation ID, and sender login are preserved even when no local repository exists. Webhook data never creates or updates installation/repository rows.
+
+`X-GitHub-Delivery` is the idempotency key. The service checks for an existing row before insert, and the unique database constraint plus `IntegrityError` recovery handles concurrent delivery races. A duplicate returns the original row and a successful response with `duplicate: true`.
+
+The event APIs are read-only local queries. Listing supports event type, processing status, repository GitHub ID, delivery ID, limit, and offset filters. Payload retrieval is a separate endpoint so normal metadata reads do not return potentially sensitive event bodies. Phase 3 has no background queue; the `received` status is the handoff point for a future worker.
+
 ## Persistence
 
 ### `github_installations`
@@ -92,6 +132,27 @@ Repository paths are normalized and validated before URL construction. NUL bytes
 | `private`, `default_branch`, `html_url`, `description`, `language` | Metadata returned to clients |
 | `is_active` | False when removed from an installation or its installation is inactive |
 | `created_at`, `updated_at` | UTC timestamps |
+
+### `webhook_events`
+
+| Column | Notes |
+| --- | --- |
+| `id` | Internal UUID string primary key |
+| `delivery_id` | Unique, indexed GitHub delivery identifier |
+| `event_type` | Indexed `X-GitHub-Event` value |
+| `action` | Optional GitHub action, indexed through the event type filter |
+| `conclusion` | Optional workflow/check conclusion |
+| `installation_id` | Optional GitHub numeric installation ID |
+| `repository_github_id` | Optional indexed GitHub numeric repository ID |
+| `repository_full_name` | Optional repository full name from the payload |
+| `repository_id` | Optional foreign key to `repositories.id`, indexed; null when unresolved |
+| `sender_login` | Optional GitHub login |
+| `payload_json` | Verified JSON object |
+| `processing_status` | `received`, `ignored`, `processed`, or `failed`; indexed and check-constrained |
+| `received_at` | Indexed UTC timestamp |
+| `processed_at`, `error_message` | Reserved for later processing |
+
+The unique `delivery_id` constraint is the authoritative duplicate protection. The internal repository foreign key is nullable and uses `ON DELETE SET NULL`; webhook ingestion never creates repository rows. Application middleware logs request method, path, status, latency, and request ID, but never request bodies, so full webhook payloads are not logged.
 
 The ORM relationship uses `delete-orphan` cascading. SQLite foreign-key enforcement is enabled on every connection through a SQLAlchemy connect event. Unique constraints provide database-level duplicate protection; services also check for existing rows before inserting.
 
@@ -129,6 +190,20 @@ Tokens are created per synchronization and are not cached across requests. A fai
 
 Installation listing, repository listing with limit/offset pagination, repository details, and contents inspection are served from the service layer. Repository details are intentionally local-only in Phase 2; there is no endpoint for arbitrary live GitHub reads. Contents inspection requires an active local repository and an active installation before a GitHub call is made.
 
+### Webhook ingestion
+
+`WebhookService.store_webhook_event`:
+
+1. Validates the delivery ID, bounded event type, and JSON object payload again at the service boundary.
+2. Returns an existing row unchanged when the delivery ID is already stored.
+3. Extracts optional action, conclusion, installation, repository, and sender fields defensively.
+4. Classifies supported actions as `received`; everything else is stored as `ignored`.
+5. Matches a local repository by GitHub numeric ID only. If the payload has no installation ID but the repository is known, the numeric installation ID is derived from the local relationship.
+6. Inserts the payload and metadata, commits once, and returns `(event, created)`.
+7. On a uniqueness race, rolls back, reloads the existing delivery, and returns it. Other SQLAlchemy failures are rolled back and surfaced as a safe `WebhookStorageError`.
+
+Reading endpoints call `get_webhook_event` and `list_webhook_events`, which query only local data. Event ID validation happens at the HTTP layer. Event payloads are returned only by the dedicated payload endpoint.
+
 ## Error mapping
 
 | Domain condition | HTTP |
@@ -146,6 +221,11 @@ Installation listing, repository listing with limit/offset pagination, repositor
 | Repository not found | `404` |
 | Repository inactive or installation inactive | `409` |
 | Invalid repository path | `400` |
+| Missing webhook header, malformed JSON, or non-object JSON | `400` |
+| Invalid webhook signature | `401` |
+| Webhook payload too large | `413` |
+| Webhook storage failure | `500` with safe detail |
+| Webhook secret not configured | `503` |
 | Invalid query/path parameters | `422` |
 | Unhandled server error | `500` with request ID only |
 
@@ -156,8 +236,10 @@ Responses never contain raw GitHub error bodies, credentials, SQL, or tracebacks
 - Pydantic Settings loads `backend/.env`, with environment variables taking precedence.
 - `.env`, SQLite files, virtual environments, caches, `secrets/`, `*.pem`, and `*.key` are ignored by Git.
 - `GITHUB_APP_ID`, `GITHUB_PRIVATE_KEY_PATH`, and `GITHUB_API_VERSION` were added in Phase 2.
+- `GITHUB_WEBHOOK_SECRET` and `WEBHOOK_MAX_PAYLOAD_BYTES` were added in Phase 3. The secret is stored as `SecretStr`; the payload limit is positive and capped at 100 MiB.
 - Relative private-key paths resolve against `backend/`, matching SQLite path behavior.
 - Empty GitHub settings are valid at startup; GitHub routes fail safely when used.
+- An empty webhook secret is valid at startup but the webhook endpoint fails closed with HTTP 503.
 
 ## Testing strategy
 
@@ -178,19 +260,36 @@ GitHub tests inject `httpx.MockTransport` into `GitHubService` through a depende
 - Contents metadata, traversal rejection, inactive repositories, and raw-content exclusion
 - Missing GitHub configuration returning HTTP 503
 
+Webhook tests generate synthetic signed payloads with the test secret and use the same temporary SQLite database. Coverage includes:
+
+- GitHub's published signature sample, valid signatures, invalid/missing/modified signatures, and incorrect secrets
+- Missing required headers, missing webhook configuration, malformed/non-object JSON, and oversized bodies
+- All six supported event families and their accepted actions
+- Workflow/check conclusion extraction
+- Duplicate delivery handling and service-level idempotency
+- Unknown event types/actions marked ignored
+- Repository association, unresolved repositories, and missing repository/installation fields
+- Safe storage failures
+- Event filtering, ordering, pagination, details, payload retrieval, and missing event IDs
+- Unique delivery ID and indexed persistence constraints
+
 The development database is never modified by tests.
 
 ## Security decisions and limitations
 
-- Phase 2 has no user authentication or authorization. Endpoints must not be exposed publicly until an auth layer is added.
+- Phases 2 and 3 have no user authentication or authorization. Endpoints must not be exposed publicly until an auth layer is added. Webhook event APIs expose repository metadata and payloads.
 - Setup registration verifies the installation against GitHub with an App JWT; it does not accept arbitrary installation metadata from the caller.
 - Tokens and private keys never appear in logs, database rows, or API responses.
 - GitHub calls are restricted to the fixed API host with redirects disabled.
 - Repository paths cannot escape the repository-relative contents endpoint.
-- Repository content is reduced to metadata before it reaches clients. File bodies are discarded, repository code is never executed, and repository content is never persisted in Phase 2.
-- No webhooks are implemented. Synchronization is explicit through the sync endpoint.
+- Repository content is reduced to metadata before it reaches clients. File bodies are discarded, repository code is never executed, and repository content is never persisted.
+- Webhook requests are authenticated with HMAC-SHA256 over the raw body before JSON parsing. Missing/empty secrets fail closed. SHA-1 fallback is intentionally unsupported.
+- Webhook body size is bounded from `Content-Length` and while streaming. Payloads are not logged in full, and the webhook secret is never returned.
+- Webhook payloads cannot create, update, or authorize repositories or installations. Association uses only the GitHub numeric repository ID against locally synchronized data.
+- Unknown webhook event types and actions are stored as ignored rather than rejected, preventing new GitHub values from crashing ingestion.
+- Webhook processing is synchronous and limited to verification and storage. No AI analysis, code execution, shell, or repository write happens in the request.
 - SQLite metadata creation is retained for simplicity. Alembic migrations remain a later-phase concern.
 
 ## Deliberate exclusions
 
-Phase 2 does not include webhooks, user OAuth login, AI/Groq calls, LangGraph agents, vector search, code generation or analysis, Docker sandboxes, commits, pull requests, billing, background workers, or the frontend. Those concerns should be added only with their respective product phases.
+Phase 3 does not include user OAuth login, AI/Groq calls, LangGraph agents, vector search, code generation or analysis, Docker sandboxes, commits, pull requests, automatic issue comments, billing, background workers/queues, or the frontend. Those concerns should be added only with their respective product phases.
