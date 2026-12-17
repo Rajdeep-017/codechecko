@@ -14,6 +14,8 @@ GITHUB_ACCEPT = "application/vnd.github+json"
 DEFAULT_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 REPOSITORIES_PER_PAGE = 100
 MAX_REPOSITORY_PAGES = 100
+COMMENTS_PER_PAGE = 100
+MAX_COMMENT_PAGES = 10
 
 
 class GitHubErrorCategory(str, Enum):
@@ -212,14 +214,35 @@ class GitHubClient:
         payload = self._request("GET", f"/app/installations/{installation_id}")
         return self._expect_dict(payload)
 
-    def create_installation_token(self, installation_id: int) -> dict[str, Any]:
-        """Exchange an App JWT for an installation access token."""
+    def create_installation_token(
+        self,
+        installation_id: int,
+        *,
+        permissions: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Exchange an App JWT for an installation access token.
+
+        The default keeps Phase 2/3 behavior. Phase 4 requests additional
+        read-only permissions explicitly.
+        """
         if installation_id <= 0:
             raise ValueError("Invalid installation ID.")
+
+        requested_permissions = (
+            {"contents": "read"} if permissions is None else dict(permissions)
+        )
+        if not requested_permissions or any(
+            not isinstance(key, str)
+            or not key.strip()
+            or value != "read"
+            for key, value in requested_permissions.items()
+        ):
+            raise ValueError("Only read-only installation permissions are allowed.")
+
         payload = self._request(
             "POST",
             f"/app/installations/{installation_id}/access_tokens",
-            json={"permissions": {"contents": "read"}},
+            json={"permissions": requested_permissions},
         )
         return self._expect_dict(payload)
 
@@ -294,3 +317,109 @@ class GitHubClient:
         if isinstance(payload, list) and all(isinstance(item, dict) for item in payload):
             return payload
         raise GitHubAPIError(GitHubErrorCategory.INVALID_RESPONSE)
+
+    def get_issue(
+        self,
+        owner: str,
+        repo: str,
+        issue_number: int,
+    ) -> dict[str, Any]:
+        """Fetch one issue or pull request by number."""
+        if (
+            not isinstance(issue_number, int)
+            or isinstance(issue_number, bool)
+            or issue_number <= 0
+        ):
+            raise ValueError("Invalid issue number.")
+
+        owner_segment = _quoted_segment(owner, "owner")
+        repo_segment = _quoted_segment(repo, "name")
+        payload = self._request(
+            "GET",
+            f"/repos/{owner_segment}/{repo_segment}/issues/{issue_number}",
+        )
+        return self._expect_dict(payload)
+
+    def get_issue_comments(
+        self,
+        owner: str,
+        repo: str,
+        issue_number: int,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Fetch a bounded number of comments for one issue."""
+        if (
+            not isinstance(issue_number, int)
+            or isinstance(issue_number, bool)
+            or issue_number <= 0
+        ):
+            raise ValueError("Invalid issue number.")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            raise ValueError("Invalid issue comment limit.")
+        if limit == 0:
+            return []
+
+        owner_segment = _quoted_segment(owner, "owner")
+        repo_segment = _quoted_segment(repo, "name")
+        per_page = min(COMMENTS_PER_PAGE, limit)
+        comments: list[dict[str, Any]] = []
+        page = 1
+
+        while page <= MAX_COMMENT_PAGES and len(comments) < limit:
+            payload = self._request(
+                "GET",
+                f"/repos/{owner_segment}/{repo_segment}/issues/{issue_number}/comments",
+                params={"per_page": per_page, "page": page},
+            )
+            if not isinstance(payload, list) or any(
+                not isinstance(item, dict) for item in payload
+            ):
+                raise GitHubAPIError(GitHubErrorCategory.INVALID_RESPONSE)
+
+            comments.extend(payload)
+            if len(payload) < per_page:
+                break
+            page += 1
+
+        return comments[:limit]
+
+    def get_repository_tree(
+        self,
+        owner: str,
+        repo: str,
+        ref: str,
+    ) -> dict[str, Any]:
+        """Fetch a recursive Git tree for a branch, tag, or commit."""
+        owner_segment = _quoted_segment(owner, "owner")
+        repo_segment = _quoted_segment(repo, "name")
+        ref_segment = _quoted_segment(ref, "ref")
+        payload = self._request(
+            "GET",
+            f"/repos/{owner_segment}/{repo_segment}/git/trees/{ref_segment}",
+            params={"recursive": "1"},
+        )
+        return self._expect_dict(payload)
+
+    def get_file_content(
+        self,
+        owner: str,
+        repo: str,
+        path: str,
+        *,
+        ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch one repository file, including GitHub's base64 content."""
+        owner_segment = _quoted_segment(owner, "owner")
+        repo_segment = _quoted_segment(repo, "name")
+        normalized_path = normalize_repository_path(path)
+        if not normalized_path:
+            raise ValueError("A file path is required.")
+
+        payload = self._request(
+            "GET",
+            f"/repos/{owner_segment}/{repo_segment}/contents/"
+            f"{quote(normalized_path, safe='/')}",
+            params={"ref": ref} if ref else None,
+        )
+        return self._expect_dict(payload)

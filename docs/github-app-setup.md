@@ -1,6 +1,6 @@
 # GitHub App setup
 
-This guide configures a GitHub App for CodePilot Phase 2 and Phase 3. Phase 2 registers App installations, synchronizes repository metadata, and lists repository files/directories through read-only API calls. Phase 3 receives verified webhook deliveries. It does **not** use user OAuth or write access.
+This guide configures a GitHub App for CodePilot Phase 2, Phase 3, and Phase 4. Phase 2 registers App installations, synchronizes repository metadata, and lists repository files/directories through read-only API calls. Phase 3 receives verified webhook deliveries. Phase 4 reads issues, comments, repository trees, and bounded file contents for read-only AI analysis. It does **not** use user OAuth or write access. See [analysis.md](analysis.md) for Phase 4 configuration and behavior.
 
 For webhook delivery testing, tunnel setup, and event inspection, see [webhooks.md](webhooks.md).
 
@@ -10,8 +10,8 @@ For webhook delivery testing, tunnel setup, and event inspection, see [webhooks.
 2. Enter a name and homepage URL. For local development, the homepage can be a placeholder such as `http://127.0.0.1:8000/`.
 3. Under **Webhook**, leave **Active** unchecked for now. It is configured after installation.
 4. Under **Repository permissions**, grant:
-   - **Contents: Read-only** — required to list repository files and directories.
-   - **Issues: Read-only** — required for `issues` and `issue_comment` webhooks.
+   - **Contents: Read-only** — required to list repository files and directories and to read default-branch context for Phase 4 analysis.
+   - **Issues: Read-only** — required for `issues` and `issue_comment` webhooks and for Phase 4 issue/comment retrieval.
    - **Pull requests: Read-only** — required for `pull_request` webhooks.
    - **Actions: Read-only** — required for `workflow_run` webhooks.
    - **Checks: Read-only** — required for `check_run` and `check_suite` webhooks.
@@ -90,6 +90,13 @@ GITHUB_PRIVATE_KEY_PATH=../secrets/github-app.private-key.pem
 GITHUB_API_VERSION=2026-03-10
 GITHUB_WEBHOOK_SECRET=<strong-random-secret>
 WEBHOOK_MAX_PAYLOAD_BYTES=26214400
+GROQ_API_KEY=<groq-api-key>
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_TIMEOUT_SECONDS=60
+GROQ_MAX_RETRIES=2
+GROQ_MAX_INPUT_FILES=12
+GROQ_MAX_FILE_SIZE_BYTES=50000
+GITHUB_ISSUE_COMMENTS_LIMIT=50
 ```
 
 Notes:
@@ -100,6 +107,7 @@ Notes:
 - The key is read only when a GitHub request is made. It is never returned by the API or written to logs.
 - If `GITHUB_WEBHOOK_SECRET` is empty, the webhook endpoint fails closed with HTTP 503. Keep it identical to the GitHub App webhook secret.
 - The secret is a `SecretStr`; it is never returned by the API or written to logs.
+- `GROQ_API_KEY` is a `SecretStr`. If it is empty in development, analysis endpoints return HTTP 503; production startup requires it. See [analysis.md](analysis.md#configuration) for the Phase 4 settings.
 
 ## 6. Register and synchronize
 
@@ -152,6 +160,7 @@ Invoke-RestMethod `
 - `GET /api/v1/github/installations` should include the installation.
 - `GET /api/v1/github/repositories` should include synchronized repositories.
 - A contents request should return metadata entries only, with no file body.
+- `POST /api/v1/analyses/issues` should return a stored analysis with validated findings; `GET /api/v1/analyses` should list it. See [analysis.md](analysis.md).
 - GitHub's **Recent Deliveries** should show a successful `ping` and successful event deliveries.
 - `GET /api/v1/webhooks/events` should include stored events; `GET /api/v1/webhooks/events/{event_id}/payload` should return the verified payload.
 - A repeated GitHub delivery should return HTTP 200 with `"duplicate": true`.
@@ -160,20 +169,22 @@ Invoke-RestMethod `
 - If setup returns HTTP 503, the App ID or private key path is missing or invalid.
 - If setup returns HTTP 404, GitHub did not recognize the installation for this App. Confirm the installation ID, account, and App.
 - If sync returns HTTP 422 with the safe detail `GitHub rejected the request.`, the App likely lacks **Contents: Read-only**. Grant the permission, approve the permission update for the installation if GitHub prompts, restart the backend, and retry.
+- If an analysis returns HTTP 422 with the safe detail `GitHub rejected the request.`, the installation may lack **Issues: Read-only** (needed to request an installation token with `issues: read`). Approve the pending permission update or reinstall the App, then retry.
 - If sync succeeds but reports `fetched: 0`, the installation has no repository access. Update the installation's repository access, then retry.
 - If GitHub returns a rate limit, the API responds with HTTP 429 and a `Retry-After` header when available.
+- If an analysis returns HTTP 503, check `GROQ_API_KEY`; if it returns HTTP 429, the Groq or GitHub rate limit was reached.
 - If the installation is suspended, it is stored with `status: "suspended"` and sync returns HTTP 409. Unsuspend it in GitHub, then run setup/sync again.
 
 ## Security and operations
 
-- **Read-only:** the installation token explicitly requests `Contents: read`. The App itself should have only read permissions.
+- **Read-only:** installation tokens request only read scopes: `Contents: read` for registration, synchronization, and context, plus `Issues: read` for issue retrieval. The App itself should have only read permissions.
 - **Tokens:** installation tokens are held in memory for one request flow, never persisted, and never included in responses or logs. GitHub expires them automatically.
 - **JWT:** the App JWT uses RS256, a 9-minute expiry, and a 60-second backdated `iat` to tolerate clock skew.
 - **Network:** the GitHub client always uses `https://api.github.com`, has connect/read timeouts, and does not follow redirects.
-- **No execution:** CodePilot discards any file body returned by GitHub, never executes repository code, and never persists repository content.
+- **No execution:** CodePilot never executes repository code. Phase 2 contents APIs discard file bodies; Phase 4 reads a bounded, filtered subset of safe files into memory for Groq analysis only and never persists or logs file contents or prompts.
 - **Webhook verification:** the raw request body is authenticated with HMAC-SHA256 before JSON parsing. The webhook secret is never returned or logged, and SHA-1 is not accepted.
 - **Webhook data:** unknown event types/actions are stored as ignored; webhook payloads never create repository or installation records automatically.
-- **Authentication:** Phase 2 and Phase 3 API endpoints are not user-authenticated. Do not expose them to the public internet until an authentication and tenant-authorization layer is added. Restrict them to localhost or a trusted network. A tunnel exposes them; stop the tunnel when finished.
+- **Authentication:** Phase 2, Phase 3, and Phase 4 API endpoints are not user-authenticated. Do not expose them to the public internet until an authentication and tenant-authorization layer is added. Restrict them to localhost or a trusted network. A tunnel exposes them; stop the tunnel when finished.
 - **Key rotation:** generate a new private key in GitHub, update `GITHUB_PRIVATE_KEY_PATH`, restart the backend, verify the endpoints, then delete the old key in GitHub. If a key is exposed, revoke it immediately.
 - **Webhook secret rotation:** generate a new secret, update GitHub and `GITHUB_WEBHOOK_SECRET`, restart the backend, and verify a new delivery. During rotation, deliveries signed with the old secret will be rejected.
 - **Permission changes:** after changing repository permissions in the GitHub App settings, installation owners may need to approve the update. Run setup and sync again.
@@ -183,9 +194,9 @@ Invoke-RestMethod `
 
 | Permission | Access | Why |
 | --- | --- | --- |
-| Contents | Read-only | List file/directory metadata and inspect repository structure |
+| Contents | Read-only | List file/directory metadata and read bounded context for read-only analysis |
 | Metadata | Read-only | Discover installation repositories and repository metadata; mandatory for all Apps |
-| Issues | Read-only | Receive `issues` and `issue_comment` webhook events |
+| Issues | Read-only | Receive `issues` and `issue_comment` webhook events and retrieve issues/comments for analysis |
 | Pull requests | Read-only | Receive `pull_request` webhook events |
 | Actions | Read-only | Receive `workflow_run` webhook events |
 | Checks | Read-only | Receive `check_run` and `check_suite` webhook events |

@@ -89,6 +89,7 @@ def create_installation_token(
     *,
     settings: Settings | None = None,
     transport: httpx.BaseTransport | None = None,
+    permissions: dict[str, str] | None = None,
 ) -> InstallationToken:
     """Request a short-lived installation access token from GitHub."""
     if installation_id <= 0:
@@ -102,7 +103,10 @@ def create_installation_token(
         api_version=resolved_settings.github_api_version,
         transport=transport,
     ) as client:
-        payload = client.create_installation_token(installation_id)
+        payload = client.create_installation_token(
+            installation_id,
+            permissions=permissions,
+        )
 
     token = payload.get("token")
     if not isinstance(token, str) or not token.strip():

@@ -34,10 +34,15 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./codepilot.db"
     groq_api_key: SecretStr = SecretStr("")
     groq_model: str = "openai/gpt-oss-120b"
+    groq_timeout_seconds: int = 60
+    groq_max_retries: int = 2
+    groq_max_input_files: int = 12
+    groq_max_file_size_bytes: int = 50_000
     github_app_id: int | None = None
     github_private_key_path: Path | None = None
     github_api_version: str = "2026-03-10"
     github_webhook_secret: SecretStr = SecretStr("")
+    github_issue_comments_limit: int = 50
     webhook_max_payload_bytes: int = 26_214_400
 
     @field_validator("database_url")
@@ -93,6 +98,67 @@ class Settings(BaseSettings):
         if not cleaned:
             raise ValueError("GITHUB_API_VERSION must not be empty.")
         return cleaned
+
+    @field_validator("groq_api_key", mode="before")
+    @classmethod
+    def normalize_groq_api_key(cls, value: object) -> SecretStr:
+        """Keep the Groq key redacted and remove accidental padding."""
+        if isinstance(value, SecretStr):
+            return value
+        if value is None:
+            return SecretStr("")
+        return SecretStr(str(value).strip())
+
+    @field_validator("groq_model")
+    @classmethod
+    def validate_groq_model(cls, value: str) -> str:
+        """Ensure a model ID is configured without hardcoding one in code."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("GROQ_MODEL must not be empty.")
+        return cleaned
+
+    @field_validator("groq_timeout_seconds")
+    @classmethod
+    def validate_groq_timeout(cls, value: int) -> int:
+        """Bound provider timeouts to a sane range."""
+        if value < 5 or value > 300:
+            raise ValueError("GROQ_TIMEOUT_SECONDS must be between 5 and 300.")
+        return value
+
+    @field_validator("groq_max_retries")
+    @classmethod
+    def validate_groq_retries(cls, value: int) -> int:
+        """Bound SDK retries to avoid unbounded request amplification."""
+        if value < 0 or value > 5:
+            raise ValueError("GROQ_MAX_RETRIES must be between 0 and 5.")
+        return value
+
+    @field_validator("groq_max_input_files")
+    @classmethod
+    def validate_groq_max_input_files(cls, value: int) -> int:
+        """Bound how many repository files can enter one prompt."""
+        if value < 1 or value > 50:
+            raise ValueError("GROQ_MAX_INPUT_FILES must be between 1 and 50.")
+        return value
+
+    @field_validator("groq_max_file_size_bytes")
+    @classmethod
+    def validate_groq_max_file_size(cls, value: int) -> int:
+        """Bound each context file to keep prompts and memory predictable."""
+        if value < 1_024 or value > 1_000_000:
+            raise ValueError(
+                "GROQ_MAX_FILE_SIZE_BYTES must be between 1024 and 1000000."
+            )
+        return value
+
+    @field_validator("github_issue_comments_limit")
+    @classmethod
+    def validate_issue_comments_limit(cls, value: int) -> int:
+        """Bound how many issue comments are included in one analysis."""
+        if value < 0 or value > 100:
+            raise ValueError("GITHUB_ISSUE_COMMENTS_LIMIT must be between 0 and 100.")
+        return value
 
     @field_validator("github_webhook_secret", mode="before")
     @classmethod

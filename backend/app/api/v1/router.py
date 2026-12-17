@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.v1.endpoints.analyses import router as analyses_router
 from app.api.v1.endpoints.github import router as github_router
 from app.api.v1.endpoints.webhooks import router as webhooks_router
 from app.core.config import Settings
@@ -77,3 +78,4 @@ def database_health_check(db: Session = Depends(get_db)) -> DatabaseHealthRespon
 api_router.include_router(health_router)
 api_router.include_router(github_router)
 api_router.include_router(webhooks_router)
+api_router.include_router(analyses_router)

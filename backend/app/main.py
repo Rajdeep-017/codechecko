@@ -25,6 +25,21 @@ from app.services.github_service import (
     RepositoryInactiveError,
     RepositoryNotFoundError,
 )
+from app.services.ai.analysis_service import (
+    AnalysisNotFoundError,
+    AnalysisServiceError,
+    AnalysisStorageError,
+    AnalysisValidationError,
+)
+from app.services.ai.base import (
+    AIConfigurationError,
+    AIInvalidResponseError,
+    AINetworkError,
+    AIProviderError,
+    AIProviderRequestError,
+    AIRateLimitError,
+    AITimeoutError,
+)
 from app.services.webhook_service import (
     WebhookEventNotFoundError,
     WebhookServiceError,
@@ -62,6 +77,14 @@ GITHUB_SERVICE_ERROR_RESPONSES: dict[type[GitHubServiceError], tuple[int, str]] 
 WEBHOOK_SERVICE_ERROR_RESPONSES: dict[type[WebhookServiceError], tuple[int, str]] = {
     WebhookEventNotFoundError: (404, "Webhook event not found."),
     WebhookStorageError: (500, "Webhook event could not be stored."),
+}
+
+ANALYSIS_SERVICE_ERROR_RESPONSES: dict[
+    type[AnalysisServiceError], tuple[int, str]
+] = {
+    AnalysisNotFoundError: (404, "Analysis not found."),
+    AnalysisValidationError: (422, "Analysis request is not supported."),
+    AnalysisStorageError: (500, "Analysis could not be stored."),
 }
 
 
@@ -269,6 +292,143 @@ def create_app(*, initialize_database: bool = True) -> FastAPI:
         return JSONResponse(
             status_code=response_status,
             content={"detail": detail},
+        )
+
+    @application.exception_handler(AnalysisServiceError)
+    async def analysis_service_error_handler(
+        request: Request,
+        exc: AnalysisServiceError,
+    ) -> JSONResponse:
+        """Map analysis business-rule failures to safe API responses."""
+        response_status, detail = ANALYSIS_SERVICE_ERROR_RESPONSES.get(
+            type(exc),
+            (400, "Analysis request could not be completed."),
+        )
+        logger.info(
+            "Analysis service error: %s path=%s [request_id=%s]",
+            type(exc).__name__,
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=response_status,
+            content={"detail": detail},
+        )
+
+    @application.exception_handler(AIConfigurationError)
+    async def ai_configuration_error_handler(
+        request: Request,
+        _: AIConfigurationError,
+    ) -> JSONResponse:
+        """Report a missing or rejected AI provider configuration safely."""
+        logger.error(
+            "AI provider configuration error: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "AI provider is not configured correctly."},
+        )
+
+    @application.exception_handler(AIRateLimitError)
+    async def ai_rate_limit_error_handler(
+        request: Request,
+        exc: AIRateLimitError,
+    ) -> JSONResponse:
+        """Report AI provider rate limits with a safe retry hint."""
+        headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            headers["Retry-After"] = str(exc.retry_after)
+        logger.warning(
+            "AI provider rate limit: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": "AI provider rate limit exceeded."},
+            headers=headers,
+        )
+
+    @application.exception_handler(AITimeoutError)
+    async def ai_timeout_error_handler(
+        request: Request,
+        _: AITimeoutError,
+    ) -> JSONResponse:
+        """Report AI provider timeouts without internal details."""
+        logger.warning(
+            "AI provider timeout: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            content={"detail": "AI provider timed out."},
+        )
+
+    @application.exception_handler(AINetworkError)
+    async def ai_network_error_handler(
+        request: Request,
+        _: AINetworkError,
+    ) -> JSONResponse:
+        """Report AI provider connectivity failures safely."""
+        logger.warning(
+            "AI provider network error: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"detail": "AI provider could not be reached."},
+        )
+
+    @application.exception_handler(AIInvalidResponseError)
+    async def ai_invalid_response_error_handler(
+        request: Request,
+        _: AIInvalidResponseError,
+    ) -> JSONResponse:
+        """Report unusable AI output without echoing it."""
+        logger.warning(
+            "AI provider invalid response: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"detail": "AI provider returned an invalid response."},
+        )
+
+    @application.exception_handler(AIProviderRequestError)
+    async def ai_provider_request_error_handler(
+        request: Request,
+        _: AIProviderRequestError,
+    ) -> JSONResponse:
+        """Report AI provider request failures without provider details."""
+        logger.warning(
+            "AI provider request failed: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"detail": "AI provider request failed."},
+        )
+
+    @application.exception_handler(AIProviderError)
+    async def ai_provider_error_handler(
+        request: Request,
+        _: AIProviderError,
+    ) -> JSONResponse:
+        """Fallback mapping for any remaining AI provider failure."""
+        logger.warning(
+            "AI provider error: path=%s [request_id=%s]",
+            request.url.path,
+            getattr(request.state, "request_id", "unknown"),
+        )
+        return JSONResponse(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            content={"detail": "AI provider request failed."},
         )
 
     return application
